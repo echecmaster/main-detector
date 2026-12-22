@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Rayons X en Temps Réel</title>
+<script src="06-os-data.js"></script>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js",
+    "vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs"
+} }
+</script>
+<style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #08070b; color: #ece8f4; overflow: hidden;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+    #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+    video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+
+    #bar { position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translateX(-50%);
+        display: flex; align-items: center; gap: 2px; padding: 5px; max-width: calc(100vw - 20px);
+        background: rgba(12, 11, 16, .78); border: 1px solid rgba(255,255,255,.12); border-radius: 9px; }
+    #bar a, #bar button { font: inherit; font-size: 13px; line-height: 1; color: #b9b3c6; background: none; border: 0;
+        border-radius: 6px; padding: 11px 12px; text-decoration: none; white-space: nowrap; cursor: pointer; }
+    #bar a:hover, #bar button:hover { color: #fff; background: rgba(255,255,255,.09); }
+    #bar button[aria-pressed="true"] { color: #fff; background: rgba(255,255,255,.16); }
+    #bar :focus-visible, #msg button:focus-visible { outline: 2px solid #c9b3ff; outline-offset: 1px; }
+    #rec::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 50%; background: #ff4b3e; }
+    #rec[aria-pressed="true"]::before { border-radius: 1px; }
+
+    #hint { position: fixed; left: 50%; top: calc(22px + env(safe-area-inset-top)); transform: translateX(-50%); width: max-content;
+        max-width: calc(100vw - 32px); padding: 10px 16px; font-size: 15px; line-height: 1.4; text-align: center; text-wrap: balance;
+        background: rgba(12, 11, 16, .78); border-radius: 8px; pointer-events: none; transition: opacity .5s; }
+    #hint.off { opacity: 0; }
+    #msg { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 16px; padding: 24px 24px 90px;
+        text-align: center; pointer-events: none; }
+    #msg[hidden] { display: none; }
+    #msg p { margin: 0; max-width: 44ch; font-size: 17px; line-height: 1.5; }
+    #msg button { pointer-events: auto; font: inherit; font-weight: 600; padding: 12px 20px; border: 0; border-radius: 8px; background: #ece8f4; color: #15121c; cursor: pointer; }
+    #credit { position: fixed; right: 10px; top: calc(8px + env(safe-area-inset-top)); font-size: 11px; color: rgba(255,255,255,.5); }
+    #credit a { color: inherit; }
+    @media (max-width: 560px) {
+        #bar a, #bar button { padding: 12px 9px; font-size: 12px; }
+        #hint { top: calc(34px + env(safe-area-inset-top)); font-size: 14px; }
+    }
+</style>
+</head>
+<body>
+<video id="cam" autoplay playsinline muted></video>
+<canvas id="scene" aria-label="Image de la webcam avec fenêtres à rayons X"></canvas>
+<div id="hint" class="off">Pince le pouce et l'index, puis étire pour ouvrir une fenêtre à rayons X</div>
+<div id="msg" role="status"><p id="msgText">Chargement des modèles…</p><button id="retry" hidden>Réessayer</button></div>
+<div id="credit">Os : <a href="https://creativecommons.org/licenses/by-sa/2.1/jp/deed.en" target="_blank" rel="noopener">BodyParts3D © DBCLS, CC BY-SA 2.1 JP</a></div>
+<nav id="bar">
+    <a href="index.html">← Hub</a>
+    <button id="clear">Effacer</button>
+    <button id="marks" aria-pressed="true">Repères</button>
+    <button id="rec" aria-pressed="false">Filmer</button>
+    <button id="full">Plein écran</button>
+</nav>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('cam'), canvas = $('scene'), ctx = canvas.getContext('2d', { alpha: false });
+const MAX_WINDOWS = 3;          // la 4e fenêtre remplace la plus ancienne
+const PINCH_ON = .24, PINCH_OFF = .38;   // distance pouce-index / taille de la main
+
+function message(text, retry = false) {
+    $('msg').hidden = !text; $('msgText').textContent = text || ''; $('retry').hidden = !retry;
+}
+$('retry').onclick = () => location.reload();
+
+let THREE, vision;
+try {
+    [THREE, vision] = await Promise.all([import('three'), import('vision')]);
+} catch (e) {
+    message("Impossible de charger les modèles. Vérifie ta connexion internet, puis réessaie.", true);
+    throw e;
+}
+const V3 = THREE.Vector3;
+
+/* ---------- Taille d'affichage ---------- */
+let W = 1, H = 1, ui = 1;       // pixels du canvas ; ui = pixels du canvas par pixel CSS
+let cover = { s: 1, ox: 0, oy: 0 };
+function resize() {
+    const cw = innerWidth, ch = innerHeight;
+    ui = Math.min(devicePixelRatio || 1, 2, 1920 / Math.max(cw, ch));
+    W = canvas.width = Math.round(cw * ui); H = canvas.height = Math.round(ch * ui);
+    renderer.setSize(W, H, false);
+    camera.right = W; camera.top = H; camera.updateProjectionMatrix();
+    flesh.width = Math.ceil(W / 6); flesh.height = Math.ceil(H / 6);
+    glow.width = Math.ceil(W / 8); glow.height = Math.ceil(H / 8);
+}
+function updateCover() {
+    const vw = video.videoWidth || 1, vh = video.videoHeight || 1, s = Math.max(W / vw, H / vh);
+    cover = { s, w: vw * s, h: vh * s, ox: (W - vw * s) / 2, oy: (H - vh * s) / 2 };
+}
+// point MediaPipe -> pixels écran (image en miroir), z positif vers la caméra
+const toScreen = p => new V3(W - (cover.ox + p.x * cover.w), cover.oy + p.y * cover.h, -p.z * cover.w);
+
+/* ---------- Squelette 3D ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
+renderer.setClearColor(0x000000, 1);
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+const scene3 = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(0, 1, 1, 0, -8000, 8000);
+const flesh = document.createElement('canvas'), glow = document.createElement('canvas');
+
+// Rendu radiographique : les bords rasants sont plus denses, tout s'additionne
+const boneMaterial = (gain, power, body, front) => new THREE.ShaderMaterial({
+    uniforms: { gain: { value: gain }, power: { value: power }, body: { value: body } },
+    vertexShader: `varying vec3 vN;
+        void main() { vN = normalMatrix * normal; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }`,
+    fragmentShader: `varying vec3 vN; uniform float gain, power, body;
+        void main() {
+            float rim = pow(1. - abs(normalize(vN).z), power);
+            vec3 col = vec3(.52, .40, .72) * body + mix(vec3(.60, .46, .90), vec3(1., .94, 1.), rim) * rim;
+            gl_FragColor = vec4(col * gain, 1.);
+        }`,
+    side: THREE.DoubleSide, depthTest: front, depthFunc: THREE.LessEqualDepth, depthWrite: false, transparent: true, blending: THREE.CustomBlending,
+    blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor
+});
+// Crâne : la surface avant bien nette, l'arrière en transparence
+const depthMat = new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide });
+const skullFront = boneMaterial(1.1, 2.7, .1, true), skullBack = boneMaterial(.1, 3, .1, false);
+const handMat = boneMaterial(.8, 2, .05, false);
+
+const bin = Uint8Array.from(atob(window.OS_BIN), c => c.charCodeAt(0)).buffer;
+const parts = window.OS_DATA.parts, geo = {};
+for (const [name, p] of Object.entries(parts)) {
+    const q = new Uint16Array(bin, p.o, p.nv * 3), pos = new Float32Array(p.nv * 3);
+    for (let i = 0; i < pos.length; i++) pos[i] = p.lo[i % 3] + q[i] * p.s;
+    const g = geo[name] = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setIndex(new THREE.BufferAttribute(new Uint16Array(bin, p.o + p.nv * 6, p.nf * 3), 1));
+    g.computeVertexNormals();
+}
+function mesh(name, mat, parent, order = 0) {
+    const m = new THREE.Mesh(geo[name], mat); m.renderOrder = order;
+    m.matrixAutoUpdate = false; m.frustumCulled = false; parent.add(m);
+    return m;
+}
+const head = new THREE.Group(); head.matrixAutoUpdate = false; scene3.add(head);
+const jaw = new THREE.Group(); jaw.matrixAutoUpdate = false; head.add(jaw);
+[depthMat, skullBack, skullFront].forEach((m, i) => { mesh('crane', m, head, i); mesh('machoire', m, jaw, i); });
+const skullSample = [];                 // quelques points du crâne pour dessiner sa silhouette
+for (let a = geo.crane.attributes.position, i = 0; i < a.count; i += 35) skullSample.push(new V3().fromBufferAttribute(a, i));
+const HINGE = new V3(0, -20, -61);      // articulation de la mâchoire (mm, repère du crâne)
+
+const flip = v => new V3(v.x, H - v.y, v.z);   // écran (y bas) -> scène (y haut)
+const ortho = (v, axis) => v.clone().addScaledVector(axis, -v.dot(axis)).normalize();
+const headInfo = { yaw: 0, jaw: 0 };
+
+function poseHead(f) {
+    const p = i => flip(f[i]), mid = (...k) => k.reduce((a, i) => a.add(p(i)), new V3()).divideScalar(k.length);
+    const across = p(454).sub(p(234)), ex = across.clone().normalize();
+    const up = p(10).sub(p(2)), ey = ortho(up, ex);
+    const ez = new V3().crossVectors(ex, ey).negate();         // négatif : image en miroir
+    const sx = across.length() / 128, sy = up.length() / 78, s = (sx + sy) / 2;   // px par mm
+    const eyes = mid(33, 133, 362, 263);
+    head.matrix.makeBasis(ex.clone().multiplyScalar(sx), ey.clone().multiplyScalar(sy), ez.clone().multiplyScalar(s));
+    head.matrix.setPosition(eyes.addScaledVector(ey, sy).addScaledVector(ez, 4 * s));
+    const gap = p(13).distanceTo(p(14)) / sy;
+    const a = Math.min(.6, Math.max(0, gap - 1.5) / 88);
+    jaw.matrix.makeTranslation(HINGE.x, HINGE.y, HINGE.z)
+        .multiply(new THREE.Matrix4().makeRotationX(a))
+        .multiply(new THREE.Matrix4().makeTranslation(-HINGE.x, -HINGE.y, -HINGE.z));
+    headInfo.yaw = Math.atan2(ez.x, ez.z) * 57.3; headInfo.jaw = a * 57.3;
+}
+
+const CHAINS = [[1, 2, 3, 4], [0, 5, 6, 7, 8], [0, 9, 10, 11, 12], [0, 13, 14, 15, 16], [0, 17, 18, 19, 20]];
+class HandRig {
+    constructor() {
+        this.group = new THREE.Group(); scene3.add(this.group);
+        this.bones = {};
+        for (const n in parts) if (n !== 'crane' && n !== 'machoire') this.bones[n] = mesh(n, handMat, this.group);
+    }
+    pose(lm, right) {
+        const p = lm.map(flip), w = p[0], { I, P } = window.OS_DATA.palm;
+        const up = p[5].clone().add(p[17]).multiplyScalar(.5).sub(w), ey = up.clone().normalize();
+        const side = p[5].clone().sub(p[17]), ex = ortho(side, ey);
+        const ez = new V3().crossVectors(ex, ey).multiplyScalar(right ? 1 : -1);  // dos de la main
+        const sy = up.length() / ((I[1] + P[1]) / 2), sx = side.dot(ex) / (I[0] - P[0]);
+        const s = Math.max(sy, sx);                              // px par mm
+        const bx = ex.clone().multiplyScalar(Math.max(sx, s * .55)), by = ey.clone().multiplyScalar(sy);
+        const palm = new THREE.Matrix4().makeBasis(bx, by, ez.clone().multiplyScalar(s)).setPosition(w);
+        this.bones.carpe.matrix.copy(palm);
+        CHAINS.forEach((c, k) => {
+            const names = k ? ['mc', 'pp', 'mp', 'dp'] : ['mc', 'pp', 'dp'];
+            names.forEach((n, j) => {
+                const key = n + k, b = p[c[j + 1]].clone();
+                let a = p[c[j]].clone();
+                if (n === 'mc') {
+                    const base = new V3(...parts[key].base).applyMatrix4(palm);
+                    a = k ? base : a.lerp(base, .5);
+                }
+                if (n === 'dp') b.lerp(a, .12);                  // l'os s'arrête avant le bout du doigt
+                const along = b.clone().sub(a), y = along.clone().normalize();
+                const z = ortho(ez, y), x = new V3().crossVectors(y, z).multiplyScalar(right ? 1 : -1);
+                this.bones[key].matrix.makeBasis(x.multiplyScalar(s), along.multiplyScalar(.97 / parts[key].L), z.multiplyScalar(s))
+                    .setPosition(a);
+            });
+        });
+        this.scale = s;
+    }
+}
+const rigs = [new HandRig(), new HandRig()];
+
+/* ---------- Lissage (filtre « 1 euro » : stable au repos, vif en mouvement) ---------- */
+class Smooth {
+    constructor(cut, beta) { this.cut = cut; this.beta = beta; this.v = null; }
+    reset() { this.v = null; }
+    run(pts, t) {
+        if (!this.v || t - this.t > 400) { this.v = pts.map(p => p.clone()); this.d = pts.map(() => new V3()); this.t = t; return this.v; }
+        const dt = Math.max(.004, (t - this.t) / 1000); this.t = t;
+        const k = f => { const r = 2 * Math.PI * f * dt; return r / (r + 1); }, unit = Math.max(W, H);
+        pts.forEach((p, i) => {
+            const v = this.v[i], speed = p.clone().sub(v).divideScalar(dt * unit);
+            this.d[i].lerp(speed, k(2));
+            v.lerp(p, k(this.cut + this.beta * this.d[i].length()));
+        });
+        return this.v;
+    }
+}
+
+/* ---------- Fenêtres et gestes ---------- */
+let windows = [];               // { x0, y0, x1, y1 } en fraction de l'écran
+let active = null, everOpened = false;
+const px = w => ({ x: Math.min(w.x0, w.x1) * W, y: Math.min(w.y0, w.y1) * H, w: Math.abs(w.x1 - w.x0) * W, h: Math.abs(w.y1 - w.y0) * H });
+
+function grab(x, y, reach) {    // x, y en pixels canvas
+    const u = x / W, v = y / H;
+    for (const w of [...windows].reverse()) {
+        for (const cx of ['x0', 'x1']) for (const cy of ['y0', 'y1'])
+            if (Math.hypot(w[cx] * W - x, w[cy] * H - y) < reach) { active = w; return { w, cx, cy }; }
+    }
+    for (const w of [...windows].reverse()) {
+        const r = px(w);
+        if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) { active = w; return { w, u, v }; }
+    }
+    const w = { x0: u, y0: v, x1: u, y1: v };
+    windows.push(w); active = w;
+    return { w, cx: 'x1', cy: 'y1', fresh: true };
+}
+function drag(g, x, y) {
+    const u = x / W, v = y / H, w = g.w;
+    if (g.cx) { w[g.cx] = u; w[g.cy] = v; }
+    else { w.x0 += u - g.u; w.x1 += u - g.u; w.y0 += v - g.v; w.y1 += v - g.v; g.u = u; g.v = v; }
+}
+function release(g) {
+    const r = px(g.w), min = 36 * ui;
+    if (r.w < min || r.h < min) windows = windows.filter(w => w !== g.w);   // réduite à rien : supprimée
+    else {
+        if (g.fresh) while (windows.length > MAX_WINDOWS) windows.shift();
+        if (!everOpened) { everOpened = true; $('hint').classList.add('off'); }
+    }
+    if (!windows.includes(active)) active = windows.at(-1) || null;
+}
+function clearAll() { windows = []; active = null; hands.forEach(h => h.grab = null); pointers.clear(); }
+
+const hands = [0, 1].map(i => ({ rig: rigs[i], smooth: new Smooth(2.2, 26), pts: null, seen: -1e9, grab: null, pinched: false, right: true }));
+const face = { smooth: new Smooth(1.8, 30), pts: null, seen: -1e9 };
+
+function assignHands(res, t) {
+    const found = res.landmarks.map((l, i) => ({ pts: l.map(toScreen), right: res.handedness[i][0].categoryName === 'Right', world: res.worldLandmarks[i] }));
+    const free = hands.slice();
+    // chaque main détectée va à l'emplacement dont le poignet est le plus proche
+    const pairs = [];
+    for (const f of found) for (const h of free)
+        pairs.push({ f, h, d: h.pts ? h.pts[0].distanceTo(f.pts[0]) : 1e6 });
+    pairs.sort((a, b) => a.d - b.d);
+    const used = new Set();
+    for (const { f, h } of pairs) {
+        if (used.has(f) || used.has(h)) continue;
+        used.add(f); used.add(h);
+        if (t - h.seen > 400) h.smooth.reset();
+        h.pts = h.smooth.run(f.pts, t); h.right = f.right; h.seen = t;
+        const dw = (a, b) => Math.hypot(f.world[a].x - f.world[b].x, f.world[a].y - f.world[b].y, f.world[a].z - f.world[b].z);
+        const pinch = dw(4, 8) / dw(0, 9);
+        const c = h.pts[4].clone().lerp(h.pts[8], .5); h.pinchAt = c;
+        if (!h.pinched && pinch < PINCH_ON) { h.pinched = true; h.grab = grab(c.x, c.y, 34 * ui); }
+        else if (h.pinched && pinch > PINCH_OFF) { h.pinched = false; if (h.grab) release(h.grab); h.grab = null; }
+        if (h.grab) drag(h.grab, c.x, c.y);
+    }
+    for (const h of hands) if (h.pts && t - h.seen > 250) {
+        h.pts = null; h.pinched = false;
+        if (h.grab) release(h.grab); h.grab = null;
+    }
+}
+
+// Souris et tactile : mêmes gestes que la main
+const pointers = new Map();
+canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, grab(e.clientX * ui, e.clientY * ui, 22 * ui));
+});
+canvas.addEventListener('pointermove', e => { const g = pointers.get(e.pointerId); if (g) drag(g, e.clientX * ui, e.clientY * ui); });
+for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, e => {
+    const g = pointers.get(e.pointerId); if (g) { pointers.delete(e.pointerId); release(g); }
+});
+
+/* ---------- Dessin ---------- */
+const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
+const FACE_MARKS = [[127, 105, 334, 356], [10, 168, 1, 152], [205, 1, 425]];
+let showMarks = true;
+
+function drawVideo() {
+    ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, cover.ox, cover.oy, cover.w, cover.h);
+    ctx.restore();
+}
+// Contour convexe d'un nuage de points
+function hull(pts) {
+    pts.sort((a, b) => a.x - b.x || a.y - b.y);
+    const half = list => list.reduce((h, p) => {
+        while (h.length > 1 && (h.at(-1).x - h.at(-2).x) * (p.y - h.at(-2).y) - (h.at(-1).y - h.at(-2).y) * (p.x - h.at(-2).x) <= 0) h.pop();
+        h.push(p); return h;
+    }, []).slice(0, -1);
+    return [...half(pts), ...half(pts.slice().reverse())];
+}
+// Silhouette douce des tissus autour des os
+function drawFlesh() {
+    const c = flesh.getContext('2d'), k = flesh.width / W;
+    c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, flesh.width, flesh.height);
+    c.setTransform(k, 0, 0, k, 0, 0);
+    c.fillStyle = c.strokeStyle = '#fff'; c.lineCap = c.lineJoin = 'round';
+    if (face.pts) {
+        const pts = skullSample.map(v => flip(v.clone().applyMatrix4(head.matrix)));
+        c.beginPath(); for (const p of hull([...pts, ...OVAL.map(i => face.pts[i])])) c.lineTo(p.x, p.y);
+        c.closePath(); c.fill();
+    }
+    for (const h of hands) if (h.pts) {
+        const p = h.pts, s = h.rig.scale;
+        c.lineWidth = 15 * s;
+        for (const ch of [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]]) {
+            c.beginPath(); ch.forEach(i => c.lineTo(p[i].x, p[i].y)); c.stroke();
+        }
+        c.beginPath(); [0, 1, 2, 5, 9, 13, 17].forEach(i => c.lineTo(p[i].x, p[i].y)); c.closePath(); c.stroke(); c.fill();
+    }
+    c.globalCompositeOperation = 'source-in'; c.fillStyle = '#5b4a78';
+    c.fillRect(0, 0, W, H); c.globalCompositeOperation = 'source-over';
+}
+
+function drawXray() {
+    head.visible = !!face.pts; if (face.pts) poseHead(face.pts);
+    for (const h of hands) { h.rig.group.visible = !!h.pts; if (h.pts) h.rig.pose(h.pts, h.right); }
+    if (!windows.length) return;
+    renderer.render(scene3, camera);
+    drawFlesh();
+    const g = glow.getContext('2d'); g.drawImage(renderer.domElement, 0, 0, glow.width, glow.height);
+    ctx.save(); ctx.beginPath();
+    for (const w of windows) { const r = px(w); ctx.rect(r.x, r.y, r.w, r.h); }
+    ctx.clip('nonzero');
+    ctx.fillStyle = 'rgba(22,17,30,.22)'; ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = .78; ctx.drawImage(flesh, 0, 0, W, H);
+    ctx.globalAlpha = .5; ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(glow, 0, 0, W, H);
+    ctx.globalAlpha = 1; ctx.drawImage(renderer.domElement, 0, 0, W, H);
+    ctx.restore();
+}
+
+function drawMarks() {
+    if (!showMarks || !face.pts) return;
+    const f = face.pts, r = 3 * ui;
+    ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.lineWidth = ui; ctx.beginPath();
+    for (const l of FACE_MARKS) l.forEach((i, k) => ctx[k ? 'lineTo' : 'moveTo'](f[i].x, f[i].y));
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.fillStyle = 'rgba(0,0,0,.35)';
+    for (const i of new Set(FACE_MARKS.flat())) {
+        ctx.fillRect(f[i].x - r, f[i].y - r, 2 * r, 2 * r); ctx.strokeRect(f[i].x - r, f[i].y - r, 2 * r, 2 * r);
+    }
+}
+
+const wave = new Float32Array(48);
+function drawFrames(t) {
+    for (const w of windows) {
+        const { x, y, w: bw, h: bh } = px(w), L = Math.min(16 * ui, bw / 3, bh / 3);
+        ctx.strokeStyle = 'rgba(255,255,255,.6)'; ctx.lineWidth = ui; ctx.strokeRect(x, y, bw, bh);
+        // graduations tous les 12 px
+        ctx.beginPath();
+        for (let i = 12 * ui; i < bw - 4; i += 12 * ui) { ctx.moveTo(x + i, y); ctx.lineTo(x + i, y + 4 * ui); ctx.moveTo(x + i, y + bh); ctx.lineTo(x + i, y + bh - 4 * ui); }
+        ctx.strokeStyle = 'rgba(255,255,255,.4)'; ctx.stroke();
+        ctx.beginPath(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 3 * ui;
+        for (const [cx, cy, dx, dy] of [[x, y, 1, 1], [x + bw, y, -1, 1], [x, y + bh, 1, -1], [x + bw, y + bh, -1, -1]]) {
+            ctx.moveTo(cx + dx * L, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy * L);
+        }
+        ctx.stroke();
+    }
+    for (const h of hands) if (h.grab) {
+        ctx.beginPath(); ctx.arc(h.pinchAt.x, h.pinchAt.y, 7 * ui, 0, 7); ctx.lineWidth = 2 * ui; ctx.strokeStyle = '#fff'; ctx.stroke();
+    }
+    if (active) drawReadout(px(active));
+}
+function drawReadout(r) {
+    // Mesures réelles : position et taille de la fenêtre, rotation de la tête, ouverture de la mâchoire, luminosité
+    const rows = [['X', r.x / ui], ['Y', r.y / ui], ['L', r.w / ui], ['H', r.h / ui]].map(([k, v]) => [k, v.toFixed(0)]);
+    if (face.pts) rows.push(['ROT', headInfo.yaw.toFixed(1) + '°'], ['MÂCH', headInfo.jaw.toFixed(1) + '°']);
+    rows.push(['IPS', fps.toFixed(0)]);
+    const w = 84 * ui, lh = 13 * ui;
+    let x = r.x + r.w + 12 * ui; if (x + w > W) x = r.x - w - 12 * ui; if (x < 0) x = r.x + r.w - w - 10 * ui;
+    const y = r.y + 8 * ui;
+    ctx.beginPath(); ctx.lineWidth = ui; ctx.strokeStyle = 'rgba(255,255,255,.8)';
+    wave.forEach((v, i) => ctx.lineTo(x + i / (wave.length - 1) * w, y - v * 7 * ui)); ctx.stroke();
+    ctx.font = `${10.5 * ui}px ui-monospace, Consolas, Menlo, monospace`; ctx.fillStyle = 'rgba(255,255,255,.88)';
+    ctx.shadowColor = 'rgba(0,0,0,.7)'; ctx.shadowBlur = 3 * ui;
+    rows.forEach(([k, v], i) => {
+        ctx.textAlign = 'left'; ctx.fillText(k, x, y + 18 * ui + i * lh);
+        ctx.textAlign = 'right'; ctx.fillText(v, x + w, y + 18 * ui + i * lh);
+    });
+    ctx.shadowBlur = 0;
+}
+
+/* ---------- Boucle ---------- */
+let faceModel, handModel, lastFrame = -1, lastT = 0, fps = 30, prevKey = null;
+function tick(now) {
+    requestAnimationFrame(tick);
+    if (video.readyState < 2) return;
+    updateCover();
+    if (video.currentTime !== lastFrame) {
+        lastFrame = video.currentTime;
+        const f = faceModel.detectForVideo(video, now).faceLandmarks[0];
+        if (f) { face.pts = face.smooth.run(f.map(toScreen), now); face.seen = now; }
+        else if (now - face.seen > 250) { face.pts = null; face.smooth.reset(); }
+        assignHands(handModel.detectForVideo(video, now), now);
+        fps += (1000 / Math.max(1, now - lastT) - fps) * .08; lastT = now;
+        // le petit tracé suit la vitesse des mouvements
+        const key = (hands.find(h => h.pts)?.pts[9] || face.pts?.[1])?.clone();
+        wave.copyWithin(0, 1); wave[wave.length - 1] = key && prevKey ? Math.min(1, key.distanceTo(prevKey) / (14 * ui)) : 0; prevKey = key;
+    }
+    drawVideo(); drawXray(); drawMarks(); drawFrames(now);
+}
+
+/* ---------- Boutons ---------- */
+$('clear').onclick = clearAll;
+$('marks').onclick = e => { showMarks = !showMarks; e.currentTarget.setAttribute('aria-pressed', showMarks); };
+if (!document.documentElement.requestFullscreen) $('full').hidden = true;
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+let recorder = null;
+if (!window.MediaRecorder || !canvas.captureStream) $('rec').hidden = true;
+$('rec').onclick = () => {
+    if (recorder) return recorder.stop();
+    const type = ['video/mp4;codecs=avc1.640028', 'video/webm;codecs=vp9', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+    const chunks = [], r = recorder = new MediaRecorder(canvas.captureStream(30), { mimeType: type, videoBitsPerSecond: 10e6 });
+    r.ondataavailable = e => chunks.push(e.data);
+    r.onstop = () => {
+        const a = document.createElement('a'), url = URL.createObjectURL(new Blob(chunks, { type: r.mimeType }));
+        a.href = url; a.download = 'rayons-x.' + (r.mimeType.includes('mp4') ? 'mp4' : 'webm'); a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        recorder = null; $('rec').setAttribute('aria-pressed', false); $('rec').textContent = 'Filmer';
+    };
+    r.start(); $('rec').setAttribute('aria-pressed', true); $('rec').textContent = 'Arrêter';
+};
+
+/* ---------- Démarrage ---------- */
+async function loadModels() {
+    const files = await vision.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm');
+    const base = 'https://storage.googleapis.com/mediapipe-models/';
+    const make = async (Cls, path, opts) => {
+        const o = delegate => ({ baseOptions: { modelAssetPath: base + path, delegate }, runningMode: 'VIDEO', ...opts });
+        try { return await Cls.createFromOptions(files, o('GPU')); }
+        catch { return Cls.createFromOptions(files, o('CPU')); }
+    };
+    faceModel = await make(vision.FaceLandmarker, 'face_landmarker/face_landmarker/float16/1/face_landmarker.task', { numFaces: 1 });
+    handModel = await make(vision.HandLandmarker, 'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', { numHands: 2 });
+}
+async function startCamera() {
+    if (!navigator.mediaDevices?.getUserMedia) throw new DOMException('', 'InsecureContext');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } });
+    await video.play();
+}
+addEventListener('resize', resize); resize();
+const camera_ = startCamera().then(() => null, e => e);
+const models_ = loadModels().then(() => null, e => e);
+const camError = await camera_, modelError = await models_;
+if (camError) {
+    console.error(camError);
+    message({
+        NotAllowedError: "La webcam est bloquée. Autorise-la dans ton navigateur (icône à gauche de l'adresse), puis réessaie.",
+        NotFoundError: "Aucune webcam trouvée. Branches-en une, puis réessaie.",
+        NotReadableError: "La webcam est déjà utilisée par une autre application. Ferme-la, puis réessaie.",
+        InsecureContext: "La webcam ne marche que sur une adresse en https ou en local."
+    }[camError.name] || "La webcam n'a pas pu démarrer. Réessaie.", true);
+} else if (modelError) {
+    console.error(modelError);
+    message("Impossible de charger les modèles. Vérifie ta connexion internet, puis réessaie.", true);
+} else {
+    message(''); $('hint').classList.remove('off');
+    requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>
